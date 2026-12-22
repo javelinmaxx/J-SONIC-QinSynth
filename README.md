@@ -1,5 +1,18 @@
 # Qin Synth
 
+[Download Qin Synth](https://github.com/javelinmaxx/J-SONIC-QinSynth/releases/latest) · [Suite](https://github.com/javelinmaxx/J-SONIC-Processor-Suite) · [Build guide](https://github.com/javelinmaxx/J-SONIC-Processor-Suite/blob/master/docs/BUILDING.md)
+
+Build this project in the suite at `projects/QinSynth`. The parent checkout provides
+JUCE, shared DSP and UI components, and plugin versions. Run build commands from
+the suite root.
+
+```sh
+git clone --recurse-submodules --shallow-submodules --depth 1 https://github.com/javelinmaxx/J-SONIC-Processor-Suite.git
+cd J-SONIC-Processor-Suite
+cmake -S projects/QinSynth -B build/QinSynth -DCMAKE_BUILD_TYPE=Release
+cmake --build build/QinSynth --config Release --target QinSynth_VST3
+```
+
 CPU measurements for cached pan gains and interpolated noise glide coefficients,
 plus the TB-303 lookup stability probe, are in
 [the performance optimization report](Tests/PERFORMANCE_OPTIMIZATION.md).
