@@ -533,7 +533,19 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
         button.setTooltip("Collapse or expand the "+juce::String(panelNames[i])+" section.");
         button.setColour(juce::TextButton::buttonColourId,stageStyle::inset);
         button.setColour(juce::TextButton::textColourOffId,highlightRed);
-        button.onClick=[this,i] { folded[i]=!folded[i]; refreshHeight(); resized(); repaint(); };
+        const juce::Identifier key ("foldSection"+juce::String (int (i)));
+        button.setComponentID ("fold-"+juce::String (panelNames[i]));
+        folded[i]=bool (processor.parameters.state.getProperty (key,false));
+        button.onClick=[this,i,key]
+        {
+            folded[i]=!folded[i];
+            processor.parameters.state.setProperty (key,folded[i],nullptr);
+            processor.updateHostDisplay (juce::AudioProcessor::ChangeDetails().withNonParameterStateChanged (true));
+            if (i == 4 && !folded[i]) updateDrivePreview();
+            refreshHeight();
+            resized();
+            repaint();
+        };
         addAndMakeVisible(button);
     }
     styleTab(mpeButton,"MPE",0);
@@ -1212,6 +1224,7 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
     for(auto& button:timesFiveButtons) button.snapToState();
     transformerButton.snapToState();
     updateVisibility(); editorScaling::enable(*this,designWidth,designHeight);
+    refreshHeight();
     updateDrivePreview(); gpu.attach(*this); startTimerHz(40);
     dimmer.attachHostBypass(*this,processor.bypassActivity());
 }
@@ -1259,6 +1272,7 @@ void QinSynthEditor::updateEnvelopeTimePresentation()
 }
 void QinSynthEditor::updateDrivePreview()
 {
+    if (folded[4]) return;
     qin::DriveCircuitBank circuit;
     circuit.prepare(48000.0);
     const auto mode=std::clamp(juce::roundToInt(driveMode.getValue()),0,3);
@@ -1314,7 +1328,7 @@ void QinSynthEditor::timerCallback()
     if((cutoff<=0)!=(liveCutoff<=0) || (cutoff>0 && std::abs(std::log(cutoff/std::max(1.f,liveCutoff)))>.002f))
     {
         liveCutoff=cutoff;
-        repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{455,138,218,67}));
+        if(!folded[2]) repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{455,138,218,67}));
     }
     const auto target=juce::roundToInt(processor.parameters.getRawParameterValue("modTarget")->load());
     const auto depth=processor.parameters.getRawParameterValue("modDepth")->load();
@@ -1326,7 +1340,7 @@ void QinSynthEditor::timerCallback()
     {
         resonanceModulated=modulating;
         liveResonance=nextResonance;
-        repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{455,138,218,67}));
+        if(!folded[2]) repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{455,138,218,67}));
     }
     const auto* parameter=processor.parameters.getParameter("filterResonance");
     resonanceIndicator.setPosition(parameter!=nullptr
@@ -1367,7 +1381,7 @@ void QinSynthEditor::timerCallback()
         lastOscPreviewModTarget=previewModTarget;
         lastOscPreviewModValue=previewModTarget>=0 ? liveMod.normalized : 0.f;
         lastOscPreviewValues=previewValues;
-        repaint(editorScaling::repaintArea(*this,designWidth,designHeight,
+        if(!folded[0]) repaint(editorScaling::repaintArea(*this,designWidth,designHeight,
             {oscPlotX,oscPlotY,oscPlotWidth,oscPlotHeight}));
     }
     if(direct)
