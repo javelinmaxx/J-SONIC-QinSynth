@@ -14,6 +14,8 @@
 
 struct QinSynthTestAccess
 {
+    static qin::Expression expression(const QinSynthProcessor& p,size_t voice) { return p.voices[voice].expression; }
+    static float cutoffHz(const QinSynthProcessor& p,size_t voice) { return p.voices[voice].cutoff; }
     static void setParallel(QinSynthProcessor& p,bool enabled) { p.parallelVoicesEnabled=enabled; }
     static uint32_t parallelJobs(const QinSynthProcessor& p)
     { return p.parallelVoiceJobs.load(std::memory_order_relaxed); }
@@ -118,6 +120,29 @@ struct QinSynthTestAccess
 };
 struct QinSynthEditorTestAccess
 {
+    static void testWheels(QinSynthEditor& e)
+    {
+        e.pitchWheel.setValue(.75,juce::sendNotificationSync);
+        e.modWheel.setValue(.25,juce::sendNotificationSync);
+        if(e.processor.performance.pitch.load()<.74f || e.processor.performance.mod.load()<.24f)
+            throw std::runtime_error("On-screen wheels must drive the synth");
+        e.pitchWheel.onDragEnd();
+        if(std::abs(e.processor.performance.pitch.load())>.001f)
+            throw std::runtime_error("Pitch wheel must spring back");
+        e.modWheel.setValue(0.,juce::sendNotificationSync);
+    }
+    static void fold(QinSynthEditor& e,size_t i)
+    {
+        e.folds[i].onClick();
+        if(e.sections[i].isVisible()==e.folded[i] || !e.folds[i].isVisible())
+            throw std::runtime_error("Fold buttons must remain accessible");
+    }
+    static bool foldedLayout(QinSynthEditor& e)
+    {
+        return e.getHeight()<400 && e.slideTime.getY()<230 && e.sliders[18].getY()<280
+            && e.sliders[36].getY()<200 && e.sliders[44].getParentComponent()==&e.sections[4];
+    }
+
     static bool compactButtonsUseKnobPalette(const QinSynthEditor& editor)
     {
         for(const juce::TextButton* button:{&editor.oscillatorTabs[0],&editor.envelopeTabs[0],
@@ -517,6 +542,106 @@ public:
     juce::Optional<PositionInfo> getPosition() const override
     { PositionInfo position; position.setBpm(bpm); return position; }
 };
+static void testPerformanceControls()
+{
+    auto owner=std::make_unique<QinSynthProcessor>();
+    auto& p=*owner;
+    using Midi=juce::MidiMessage;
+    juce::MidiBuffer m;
+    juce::AudioBuffer<float> a(2,512);
+    set(p,"verbMix",0); set(p,"keyPan",0);
+    set(p,"osc1Level",100); set(p,"osc2Level",0); set(p,"osc3Level",0);
+    set(p,"osc1WaveX",100); set(p,"osc1WaveY",100); set(p,"osc1Retrig",1);
+    set(p,"driveMix",0); set(p,"filterType",0); set(p,"modDepth",0);
+    const auto render=[&] { p.processBlock(a,m); m.clear(); };
+    const auto measure=[&](int copies,float spread,float tone,float mix)
+    {
+        set(p,"osc1Unison",float(copies)); set(p,"osc1Detune",20); set(p,"osc1Spread",spread);
+        set(p,"verbTone",tone); set(p,"verbMix",mix); set(p,"time",40); set(p,"scatter",0);
+        p.prepareToPlay(48000,512);
+        m.addEvent(Midi::noteOn(1,69,1.f),0);
+        double powerSum=0, side=0;
+        for(int block=0;block<200;++block)
+        {
+            render();
+            if(block<10) continue;
+            powerSum+=power(a,0)+power(a,1);
+            for(int i=0;i<512;++i)
+            {
+                const double delta=a.getSample(0,i)-a.getSample(1,i);
+                side+=.5*delta*delta;
+            }
+        }
+        if(!(powerSum>0)) throw std::runtime_error("Expected an audible test tone");
+        return std::make_pair(powerSum,side/powerSum);
+    };
+    const auto single=measure(1,0,0,0);
+    const auto mono=measure(8,0,0,0), wide=measure(8,100,0,0);
+    std::cout<<"A4, eight copies: "<<10*std::log10(wide.first/single.first)
+             <<" dB relative to one, side energy "<<100*wide.second<<"%\n";
+    if(mono.second>1.e-9 || wide.second<.1 || std::abs(10*std::log10(wide.first/single.first))>1.)
+        throw std::runtime_error("Unison must keep sustained level within 1 dB and separate detuned copies");
+    if(std::abs(measure(1,0,100,0).first-single.first)>1.e-5)
+        throw std::runtime_error("Delay tone must leave dry audio unchanged");
+    set(p,"osc1Octave",2);
+    if(measure(1,0,100,100).first<=measure(1,0,-100,100).first*1.05)
+        throw std::runtime_error("Bright delay tone must lift upper frequencies in the wet return");
+    set(p,"osc1Octave",0); set(p,"verbMix",0);
+    p.prepareToPlay(48000,512);
+    m.addEvent(Midi::noteOn(1,69,1.f),0);
+    m.addEvent(Midi::pitchWheel(1,16383),256);
+    render(); render();
+    const auto phase=QinSynthTestAccess::monoPhase(p);
+    render();
+    const auto expected=std::fmod(phase+512*440.*std::exp2(2./12.)/48000.,1.);
+    if(std::abs(QinSynthTestAccess::monoPhase(p)-expected)>1.e-4)
+        throw std::runtime_error("MIDI pitch wheel must bend the running oscillator by two semitones");
+    m.addEvent(Midi::pitchWheel(1,8192),0);
+    m.addEvent(Midi::controllerEvent(1,1,127),0);
+    render(); render();
+    const auto before=QinSynthTestAccess::monoPhase(p);
+    render();
+    if(std::abs(QinSynthTestAccess::monoPhase(p)-std::fmod(before+512*440./48000.,1.))<.001)
+        throw std::runtime_error("CC1 must add vibrato");
+    set(p,"mpe",1); set(p,"filterType",3); set(p,"filterCutoff",400); set(p,"filterEnvAmount",0);
+    set(p,"filterKeyFollow",0); set(p,"verbTone",-48);
+    p.prepareToPlay(48000,512);
+    if(!p.supportsMPE()) throw std::runtime_error("Qin must advertise MPE to hosts");
+    m.addEvent(Midi::pitchWheel(1,16383),0);
+    m.addEvent(Midi::pitchWheel(2,12288),0);
+    m.addEvent(Midi::channelPressureChange(2,127),0);
+    m.addEvent(Midi::controllerEvent(2,74,127),0);
+    for(int channel=2;channel<=5;++channel) m.addEvent(Midi::noteOn(channel,60,.7f),0);
+    render();
+    const auto first=QinSynthTestAccess::expression(p,0), second=QinSynthTestAccess::expression(p,1);
+    if(std::abs(first.semitones-26.f)>.01f || std::abs(second.semitones-2.f)>.01f
+       || first.pressure<.99f || second.pressure>0 || first.slide<.99f || second.slide>0
+       || QinSynthTestAccess::cutoffHz(p,0)<QinSynthTestAccess::cutoffHz(p,1)*5)
+        throw std::runtime_error("MPE must combine master bend and isolated per-note bend, pressure and slide");
+    m.addEvent(Midi::noteOff(2,60),0);
+    m.addEvent(Midi::pitchWheel(2,0),1); render();
+    if(!QinSynthTestAccess::held(p,1) || QinSynthTestAccess::expression(p,0).semitones<25.9f)
+        throw std::runtime_error("Reusing a member channel must not bend an existing tail");
+    m=juce::MPEMessages::setLowerZone(10,12,2);
+    m.addEvent(Midi::pitchWheel(3,0),128); render(); render();
+    if(std::abs(QinSynthTestAccess::expression(p,1).semitones+10.f)>.01f)
+        throw std::runtime_error("MPE RPN bend range configuration must take effect");
+    m.addEvent(Midi::controllerEvent(1,64,127),0);
+    m.addEvent(Midi::noteOff(3,60),1);
+    m.addEvent(Midi::allNotesOff(4),2);
+    render();
+    if(!QinSynthTestAccess::held(p,3) || QinSynthTestAccess::held(p,2))
+        throw std::runtime_error("Member panic must not stop other member channels");
+    m.addEvent(Midi::controllerEvent(1,64,0),0);
+    m.addEvent(Midi::allNotesOff(1),2);
+    render();
+    if(QinSynthTestAccess::held(p,3)) throw std::runtime_error("Master panic must release the whole zone");
+    juce::MemoryBlock state; p.getStateInformation(state);
+    set(p,"mpe",0); set(p,"verbTone",0); p.setStateInformation(state.getData(),int(state.getSize()));
+    if(p.parameters.getRawParameterValue("mpe")->load()<.5f || std::abs(p.parameters.getRawParameterValue("verbTone")->load()+48.f)>.01f)
+        throw std::runtime_error("MPE and tone must survive host recall");
+}
+
 int main(int argc,char** argv)
 {
     try
@@ -528,6 +653,7 @@ int main(int argc,char** argv)
             return streamStability::run<QinSynthProcessor> (offlineStability);
         }
         juce::ScopedJuceInitialiser_GUI gui;
+        testPerformanceControls();
         if(argc>2 && juce::String(argv[1])=="--dim-preview")
         {
             editorDimmingPreview::renderHostBypass<QinSynthProcessor>(juce::File(argv[2]));
@@ -2409,6 +2535,7 @@ int main(int argc,char** argv)
                 if(!stream.openedOk() || !png.writeImageToStream(image,stream))
                     throw std::runtime_error("Qin UI preview could not be saved");
             };
+            QinSynthEditorTestAccess::testWheels(editor);
             if(argc>1) save(argv[1]);
             QinSynthEditorTestAccess::browse(editor,true);
             if(argc>1) save(juce::File(argv[1]).getSiblingFile("qin-presets.png").getFullPathName().toRawUTF8());
@@ -2428,6 +2555,14 @@ int main(int argc,char** argv)
                || !QinSynthEditorTestAccess::outputSectionVisible(editor))
                 throw std::runtime_error("Delay-verb tab must show only the reverb controls");
             if(argc>3) save(argv[3]);
+            for(size_t i:{0u,2u,4u}) QinSynthEditorTestAccess::fold(editor,i);
+            if(!QinSynthEditorTestAccess::foldedLayout(editor)) throw std::runtime_error("Folding top panels must move controls up");
+            if(argc>1) save(juce::File(argv[1]).getSiblingFile("qin-folded.png").getFullPathName().toRawUTF8());
+            for(size_t i:{1u,3u,5u}) QinSynthEditorTestAccess::fold(editor,i);
+            if(editor.getHeight()>200) throw std::runtime_error("Fully folded editor should be compact");
+            for(size_t i=0;i<6;++i) QinSynthEditorTestAccess::fold(editor,i);
+            if(editor.getHeight()!=640 || !QinSynthEditorTestAccess::delayFxVisible(editor))
+                throw std::runtime_error("Expanding panels must restore the selected FX tab");
             QinSynthEditorTestAccess::envelope(editor,2);
             if(!QinSynthEditorTestAccess::modVisible(editor) || !QinSynthEditorTestAccess::timesFiveVisible(editor))
                 throw std::runtime_error("MOD tab must show destination and depth controls");

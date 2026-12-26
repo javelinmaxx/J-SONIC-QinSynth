@@ -300,8 +300,12 @@ bool QinPresetManager::load(const Entry& entry)
         if(entry.factoryIndex>=int(factory.size())) return false;
         auto state=processor.parameters.copyState();
         for(auto child:state)
-            if(auto* parameter=processor.parameters.getParameter(child.getProperty(idProperty).toString()))
+        {
+            const auto id=child.getProperty(idProperty).toString();
+            if(id=="mpe") continue; // Keep the controller configuration while auditioning patches.
+            if(auto* parameter=processor.parameters.getParameter(id))
                 child.setProperty(valueProperty,parameter->convertFrom0to1(parameter->getDefaultValue()),nullptr);
+        }
         setFactoryValues(state,entry.factoryIndex);
         state.setProperty(nameProperty,factory[size_t(entry.factoryIndex)].name,nullptr);
         state.setProperty(kindProperty,"factory",nullptr);

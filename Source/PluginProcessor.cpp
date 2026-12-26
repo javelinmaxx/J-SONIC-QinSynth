@@ -197,6 +197,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout QinSynthProcessor::layout()
         "Drive post high cut",highCutRange,20000.f,juce::AudioParameterFloatAttributes().withLabel("Hz")));
     result.add(std::make_unique<juce::AudioParameterChoice>(juce::ParameterID{"tuneDivision",1},
         "Keyboard division",juce::StringArray{"12 keys","19 EDO","24 EDO","31 EDO"},0));
+    add("verbTone","Delay-verb tone",-100,100,.1f,0,"%");
+    result.add(std::make_unique<juce::AudioParameterBool>(juce::ParameterID{"mpe",1},"MPE",false));
     return result;
 }
 QinSynthProcessor::QinSynthProcessor()
@@ -285,7 +287,8 @@ void QinSynthProcessor::prepareToPlay(double rate,int expectedBlockSize)
         coefficientTable[size_t(i)]=std::tan(juce::MathConstants<double>::pi*.44*double(i)/coefficientTableSize);
     masterFilter={}; masterCutoff=smoothedFilterMerge=0;
     smoothedModDepth=std::clamp(parameters.getRawParameterValue("modDepth")->load()*.01f,-1.f,1.f);
-    voiceAge=onsetCount=0; onsetTap=onsetPhase=0; sustain=false;
+    voiceAge=onsetCount=0; onsetTap=onsetPhase=0; pedals={}; vibratoPhase=0;
+    performance.reset(parameters.getRawParameterValue("mpe")->load()>=.5f);
     activeVoiceCount.store(0,std::memory_order_relaxed);
     driveCircuit.prepare(sampleRate);
     driveInputFilter.prepare(sampleRate,
@@ -424,6 +427,8 @@ QinSynthProcessor::Settings QinSynthProcessor::readSettings() const noexcept
     settings.legatoMode=std::clamp(juce::roundToInt(get("legatoMode")),0,3);
     settings.slideMs=std::clamp(get("slideTime"),0.f,2000.f);
     settings.slideShape=std::clamp(get("slideShape")*.01f,0.f,1.f);
+    settings.mpe=get("mpe")>=.5f;
+    settings.tone=get("verbTone")*.01f;
     settings.verbSync=get("verbSync")>=.5f;
     settings.verbNote=std::clamp(juce::roundToInt(get("verbNote")),0,int(lan::noteLengths.size())-1);
     settings.verbTime=settings.verbSync
@@ -563,6 +568,7 @@ double QinSynthProcessor::advancePitch(Voice& voice,const Settings& settings) co
 }
 void QinSynthProcessor::handleMidi(const juce::MidiMessage& message,const Settings& settings)
 {
+    performance.receive(message);
     if(message.isNoteOn())
     {
         const auto note=message.getNoteNumber();
@@ -729,27 +735,36 @@ void QinSynthProcessor::handleMidi(const juce::MidiMessage& message,const Settin
                         retargetVoice(voice,previous.note,previous.channel,settings);
                         return;
                     }
-                voice.keyDown=false; voice.sustained=sustain;
+                voice.keyDown=false; voice.sustained=sustained(voice.channel);
             }
             return;
         }
         for(auto& voice:voices)
             if(voice.active && voice.note==message.getNoteNumber() && voice.channel==message.getChannel() && voice.keyDown)
-            { voice.keyDown=false; voice.sustained=sustain; }
+            { voice.keyDown=false; voice.sustained=sustained(voice.channel); }
     }
-    else if(message.isController() && message.getControllerNumber()==64)
+    else if(message.isController() && (message.getControllerNumber()==64 || message.getControllerNumber()==121))
     {
-        sustain=message.getControllerValue()>=64;
-        if(!sustain) for(auto& voice:voices) voice.sustained=false;
+        const int channel=settings.mpe ? message.getChannel() : 0;
+        pedals[size_t(channel)]=message.getControllerNumber()==64 && message.getControllerValue()>=64;
+        for(auto& voice:voices)
+            if(voice.sustained && !sustained(voice.channel)) voice.sustained=false;
     }
     else if(message.isAllNotesOff() || message.isAllSoundOff())
     {
-        sustain=false; heldNoteCount=0;
-        for(auto& voice:voices)
+        const auto affected=[&](int channel)
         {
-            voice.keyDown=voice.sustained=false;
-            if(message.isAllSoundOff()) voice.active=false;
-        }
+            return !settings.mpe || channel==message.getChannel() || performance.master(channel)==message.getChannel();
+        };
+        for(int ch=0;ch<=16;++ch) if(affected(ch)) pedals[size_t(ch)]=false;
+        heldNoteCount=int(std::remove_if(heldNotes.begin(),heldNotes.begin()+heldNoteCount,
+            [&](const HeldNote& n){return affected(n.channel);})-heldNotes.begin());
+        for(auto& voice:voices)
+            if(affected(voice.channel))
+            {
+                voice.keyDown=voice.sustained=false;
+                if(message.isAllSoundOff()) voice.active=false;
+            }
     }
 }
 void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start,int count,const Settings& settings,bool bypass)
@@ -772,10 +787,12 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
     const auto onsetStep=float(1.0/(sampleRate*.002));
     const auto modDepthIncrement=(settings.modDepth-smoothedModDepth)/count;
     std::array<std::array<double,maxUnison>,oscillatorCount> ratioIncrements {};
+    std::array<double,oscillatorCount> unisonGain {};
     bool pitchMoving=false;
     for(int osc=0;osc<oscillatorCount;++osc)
     {
         const auto& control=settings.oscillator[size_t(osc)];
+        unisonGain[size_t(osc)]=control.level/std::sqrt(double(control.unison));
         for(int u=0;u<control.unison;++u)
         {
             const auto offset=qin::detunePosition(u,control.unison,control.detuneShape);
@@ -814,9 +831,9 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
     const auto noiseTuneRatio=noiseActive ? std::exp2(settings.noiseOscillator.tune/12.f) : 1.0;
     const auto noiseHighPass=noiseActive ? float(1-std::exp(-twoPi
         *std::min(double(settings.noiseOscillator.highPass),sampleRate*.44)/sampleRate)) : 0.f;
-    const auto noiseAtPitch=[&](double pitch) noexcept
+    const auto noiseAtPitch=[&](double pitch,float bend) noexcept
     {
-        const auto hz=settings.tuning.frequency(pitch);
+        const auto hz=settings.tuning.frequency(pitch)*std::exp2(double(bend)/12.);
         const auto center=std::clamp(hz*noiseTuneRatio,30.0,sampleRate*.4);
         const auto g=double(filterCoefficient(float(center)));
         constexpr double damping=1.5;
@@ -826,10 +843,17 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
     std::array<std::array<std::array<qin::StereoPanGains,maxUnison>,oscillatorCount>,maxVoices> panGains {};
     std::array<qin::StereoPanGains,maxVoices> noisePanGains {};
     std::array<bool,maxVoices> movingPan {};
+    bool vibratoActive=false;
     for(size_t voiceIndex=0;voiceIndex<voices.size();++voiceIndex)
     {
         auto& voice=voices[voiceIndex];
         if(!voice.active) continue;
+        // Freeze member expression on release so a recycled MPE channel
+        // cannot retune a previous note's tail, including under sustain.
+        if(voice.keyDown || !settings.mpe || !voice.expressionReady)
+            voice.target=performance.expression(voice.channel);
+        if(!voice.expressionReady) { voice.expression=voice.target; voice.expressionReady=true; }
+        vibratoActive|=voice.target.modulation>0 || voice.expression.modulation>1.e-6f;
         if(voice.glideProgress>=1.f) voice.pan=notePan(voice.note,settings.pan);
         tunedBasePitch[voiceIndex]=settings.tuning.tunedPitch(voice.note);
         const auto base=440.0*std::exp2((tunedBasePitch[voiceIndex]-69.0)/12.0);
@@ -845,7 +869,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
                 {
                     const auto offset=control.unison==1 ? 0.0 : (2.0*u/(control.unison-1)-1.0);
                     const auto pan=std::clamp(double(voice.pan)+control.pan
-                        +offset*.35*control.spread,-.98,.98);
+                        +offset*control.spread,-.98,.98);
                     panGains[voiceIndex][size_t(osc)][size_t(u)]=qin::stereoPanLookup.evaluate(float(pan));
                 }
         }
@@ -854,16 +878,16 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
             if(!movingPan[voiceIndex])
                 noisePanGains[voiceIndex]=qin::stereoPanLookup.evaluate(
                     std::clamp(voice.pan+settings.noiseOscillator.pan,-.98f,.98f));
-            if(voice.glideProgress>=1.f)
+            if(voice.glideProgress>=1.f && !voice.noiseWasGliding)
             {
-                voice.noiseCoefficients=noiseAtPitch(voice.note);
+                voice.noiseCoefficients=noiseAtPitch(voice.note,voice.expression.semitones);
                 voice.noiseCoefficientSamples=0;
                 voice.noiseCoefficientsReady=true;
                 voice.noiseWasGliding=false;
             }
             else if(!voice.noiseCoefficientsReady)
             {
-                voice.noiseCoefficients=noiseAtPitch(voice.glideStart);
+                voice.noiseCoefficients=noiseAtPitch(voice.glideStart,voice.expression.semitones);
                 voice.noiseCoefficientsReady=true;
                 voice.noiseCoefficientSamples=0;
             }
@@ -893,6 +917,9 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
     // their values before dispatching independent voice and filter work.
     const auto advanceShared=[&](SharedFrame& frame)
     {
+        frame.vibrato=vibratoActive ? float(.5*std::sin(vibratoPhase)) : 0.f;
+        vibratoPhase+=twoPi*5.5/sampleRate;
+        if(vibratoPhase>=twoPi) vibratoPhase-=twoPi;
         const auto sharedHeld=std::any_of(voices.begin(),voices.end(),[](const Voice& voice)
         { return voice.active && (voice.keyDown || voice.sustained); });
         for(size_t env=0;env<sharedEnvelopes.size();++env)
@@ -947,8 +974,12 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
         if(!held && amp<1.e-4f) { voice.active=false; return; }
         const auto gliding=voice.glideProgress<1.f;
         const auto currentPitch=gliding ? advancePitch(voice,settings) : double(voice.note);
-        const auto pitchFactor=voice.glideProgress>=1.f ? 1.0
-            : std::exp2((settings.tuning.tunedPitch(currentPitch)-tunedBasePitch[size_t(voiceIndex)])/12.0);
+        voice.expression.follow(voice.target,cutoffSmoothing);
+        const auto& expr=voice.expression;
+        const auto bend=expr.semitones+expr.modulation*sharedFrame.vibrato;
+        const auto delta=(voice.glideProgress>=1.f ? 0.0
+            : settings.tuning.tunedPitch(currentPitch)-tunedBasePitch[size_t(voiceIndex)])+bend;
+        const auto pitchFactor=std::abs(delta)<1.e-8 ? 1.0 : std::exp2(delta/12.0);
         if(gliding) voice.pan=std::clamp(float((currentPitch-64.0)/44.0)*settings.pan,-.95f,.95f);
         double voiceLeft=0,voiceRight=0;
         const auto spreadMod=settings.modTarget==1 ? sharedFrame.modDepth*modEnv : 0.f;
@@ -967,15 +998,15 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
             const auto velvet=(random&1023u)<64u ? white*4.f : 0.f;
             const auto source=settings.noiseOscillator.style==1 ? pinkSample
                 : settings.noiseOscillator.style==2 ? velvet : white;
-            if(gliding)
+            if(gliding || std::abs(bend)>1.e-6f || std::abs(voice.target.semitones)>1.e-6f)
             {
                 if(voice.noiseCoefficientSamples==0)
                 {
                     const auto ahead=std::min(1.f,voice.glideProgress
                         +noiseUpdateSamples*voice.glideIncrement);
-                    const auto pitch=voice.glideStart+(double(voice.note)-voice.glideStart)
+                    const auto pitch=!gliding ? double(voice.note) : voice.glideStart+(double(voice.note)-voice.glideStart)
                         *qin::legatoCurve(ahead,voice.glideShape);
-                    const auto target=noiseAtPitch(pitch);
+                    const auto target=noiseAtPitch(pitch,bend);
                     auto& step=voice.noiseCoefficientStep;
                     const auto& current=voice.noiseCoefficients;
                     step.a1=(target.a1-current.a1)/noiseUpdateSamples;
@@ -991,7 +1022,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
             }
             else if(voice.noiseWasGliding)
             {
-                voice.noiseCoefficients=noiseAtPitch(currentPitch);
+                voice.noiseCoefficients=noiseAtPitch(currentPitch,bend);
                 voice.noiseCoefficientSamples=0;
                 voice.noiseWasGliding=false;
             }
@@ -1004,24 +1035,38 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
             voice.noiseHighPassState+=noiseFilter.highPass*(band-voice.noiseHighPassState);
             noiseRaw=band-voice.noiseHighPassState;
         }
+        // Retriggered copies initially add coherently. Fade from 1/N to
+        // 1/sqrt(N) as the outer pitches drift apart by one cycle. This
+        // preserves the attack and does not change the FM modulation index.
+        const auto oscillatorGain=[&](size_t osc)
+        {
+            const auto& c=settings.oscillator[osc];
+            auto& drift=voice.separation[osc];
+            if(!c.retrig || c.unison==1 || drift>=1.) return unisonGain[osc];
+            drift=std::min(1.,drift+baseSteps[size_t(voiceIndex)][osc]*pitchFactor*pitchMod
+                    *std::abs(ratios[osc][size_t(c.unison-1)]-ratios[osc][0]));
+            const auto coherent=double(c.level)/c.unison;
+            return coherent+(unisonGain[osc]-coherent)*drift;
+        };
         if(!anyFmActive)
         {
             for(int osc=0;osc<oscillatorCount;++osc)
             {
                 const auto& control=settings.oscillator[size_t(osc)];
                 if(control.level<=0) continue;
+                const auto gain=oscillatorGain(size_t(osc));
                 for(int u=0;u<control.unison;++u)
                 {
                     const auto offset=control.unison==1 ? 0.0 : (2.0*u/(control.unison-1)-1.0);
                     const auto value=oscillatorSample(voice.oscillators[size_t(osc)][size_t(u)],sharedFrame.waveMixes[size_t(osc)],
                         std::min(.49,baseSteps[size_t(voiceIndex)][size_t(osc)]
                             *ratios[size_t(osc)][size_t(u)]*pitchFactor*pitchMod),sharedFrame.dutyShapes[size_t(osc)])
-                        *control.level/control.unison;
+                        *gain;
                     auto gains=panGains[size_t(voiceIndex)][size_t(osc)][size_t(u)];
                     if(movingPan[size_t(voiceIndex)])
                     {
                         const auto pan=std::clamp(double(voice.pan)+control.pan
-                            +offset*.35*std::clamp(control.spread+spreadMod,0.f,1.f),-.98,.98);
+                            +offset*std::clamp(control.spread+spreadMod,0.f,1.f),-.98,.98);
                         gains=qin::stereoPanLookup.evaluate(float(pan));
                     }
                     voiceLeft+=value*gains.left;
@@ -1048,6 +1093,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
                         : fmOutput[size_t(sourceIndex)];
                 const auto frequencyScale=1.0+sharedFrame.fmDepth[size_t(osc)]*std::clamp(source,-1.f,1.f);
                 double sum=0;
+                const auto gain=oscillatorGain(size_t(osc));
                 for(int u=0;u<control.unison;++u)
                 {
                     const auto raw=oscillatorSample(voice.oscillators[size_t(osc)][size_t(u)],sharedFrame.waveMixes[size_t(osc)],
@@ -1057,12 +1103,12 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
                     sum+=raw;
                     if(control.level<=0) continue;
                     const auto offset=control.unison==1 ? 0.0 : (2.0*u/(control.unison-1)-1.0);
-                    const auto value=raw*control.level/control.unison;
+                    const auto value=raw*gain;
                     auto gains=panGains[size_t(voiceIndex)][size_t(osc)][size_t(u)];
                     if(movingPan[size_t(voiceIndex)])
                     {
                         const auto pan=std::clamp(double(voice.pan)+control.pan
-                            +offset*.35*std::clamp(control.spread+spreadMod,0.f,1.f),-.98,.98);
+                            +offset*std::clamp(control.spread+spreadMod,0.f,1.f),-.98,.98);
                         gains=qin::stereoPanLookup.evaluate(float(pan));
                     }
                     voiceLeft+=value*gains.left;
@@ -1092,7 +1138,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
         }
         if(settings.filterType!=0)
         {
-            const auto octaves=settings.keyFollow*float((currentPitch-60.0)/12.0)
+            const auto octaves=expr.slide*4.f+settings.keyFollow*float((currentPitch-60.0)/12.0)
                 +settings.filterEnv*filterEnv*filterEnvOctaves
                 +(settings.modTarget==3 ? sharedFrame.modDepth*modEnv*4.f : 0.f);
             const auto target=std::clamp(settings.cutoff*(std::abs(octaves)<1.e-6f ? 1.f : std::exp2(octaves)),
@@ -1106,7 +1152,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
                 : filterCoefficient(hz);
             const auto onePole=settings.filterType==2
                 ? coefficient/(1.f+coefficient) : 0.f;
-            const auto gain=.16*voice.velocity*amp;
+            const auto gain=.16*voice.velocity*amp*(1.f+expr.pressure);
             out.masterLeft=gain*voiceLeft; out.masterRight=gain*voiceRight;
             out.cutoffSum=gain*hz; out.cutoffWeight=gain;
             const auto dryLeft=voiceLeft,dryRight=voiceRight;
@@ -1118,7 +1164,7 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
             voiceLeft+=openBlend*(dryLeft-voiceLeft);
             voiceRight+=openBlend*(dryRight-voiceRight);
         }
-        const auto gain=.16*voice.velocity*amp;
+        const auto gain=.16*voice.velocity*amp*(1.f+expr.pressure);
         out.left=gain*voiceLeft; out.right=gain*voiceRight;
     };
     const auto sumFrame=[](VoiceFrame& total,const VoiceFrame& out)
@@ -1284,6 +1330,8 @@ void QinSynthProcessor::renderSegment(juce::AudioBuffer<float>& buffer,int start
     lan::Settings verb;
     verb.timeMs=settings.verbTime; verb.decaySeconds=settings.verbDecay;
     verb.scatter=settings.verbScatter; verb.diffusion=.85f; verb.width=1.25f;
+    verb.wetLowShelfHz=400; verb.wetHighShelfHz=3000;
+    verb.wetLowShelfDb=-6*settings.tone; verb.wetHighShelfDb=6*settings.tone;
     verb.mix=bypass ? 0.f : settings.verbMix;
     verb.tap=onsetTap*settings.tapMotion;
     verb.phase=onsetPhase*settings.phaseMotion;
@@ -1314,6 +1362,11 @@ void QinSynthProcessor::process(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
                 if(std::isfinite(*bpm) && *bpm>=lan::minimumTempo && *bpm<=lan::maximumTempo)
                     hostTempo.store(*bpm,std::memory_order_relaxed);
     const auto settings=readSettings();
+    if(performance.configure(settings.mpe))
+    {
+        pedals={};
+        for(auto& voice:voices) voice.sustained=false;
+    }
     liveModTarget.store(-1,std::memory_order_release);
     // Parameter ranges snap the routed value before it reaches this function.
     const auto& envTimeScale = settings.envTimeScale;
@@ -1391,6 +1444,7 @@ void QinSynthProcessor::process(juce::AudioBuffer<float>& buffer,juce::MidiBuffe
             case qin::modTargetIndex("slideShape"): modulatedSettings.slideShape = value * .01f; break;
             case qin::modTargetIndex("decay"): modulatedSettings.verbDecay = value; break;
             case qin::modTargetIndex("scatter"): modulatedSettings.verbScatter = value * .01f; break;
+            case qin::modTargetIndex("verbTone"): modulatedSettings.tone = value * .01f; break;
             case qin::modTargetIndex("verbMix"): modulatedSettings.verbMix = value * .01f; break;
             case qin::modTargetIndex("tapMotion"): modulatedSettings.tapMotion = value * .01f; break;
             case qin::modTargetIndex("phaseMotion"): modulatedSettings.phaseMotion = value * .01f; break;

@@ -27,8 +27,14 @@ const auto highlightRed=plotRed;
 const auto knobWhite=juce::Colour(0xffe8edf0);
 const auto buttonIdle=knobWhite;
 const auto buttonActive=juce::Colour(0xffe8a4af);
+const std::array<juce::Rectangle<int>,6> panels {{
+    {16,90,420,398},{16,496,420,134},{444,90,240,278},
+    {444,376,240,254},{692,90,212,398},{692,496,212,134}
+}};
+constexpr std::array<const char*,6> panelNames {"OSC","PLAY","FILTER","ENV","FX","OUTPUT"};
+constexpr int foldedHeight=34;
 struct Control { const char* id; const char* name; const char* hint; };
-constexpr std::array<Control,44> controls {{
+constexpr std::array<Control,45> controls {{
     {"osc1Level","LEVEL","Sets oscillator one's contribution to the mix."},
     {"osc1Fine","FINE","Offsets oscillator one by up to 700 cents in either direction."},
     {"osc1Unison","UNISON","Sets the number of oscillator one copies."},
@@ -72,7 +78,8 @@ constexpr std::array<Control,44> controls {{
     {"scatter","SCATTER","Morphs Lan's delay into a diffuse reverb."},
     {"verbMix","MIX","Blends the Lan effect with the synth."},
     {"tapMotion","TAP MOTION","Sets how far note onsets move Lan's feedback taps."},
-    {"phaseMotion","PHASE MOTION","Sets how strongly note onsets change Lan's phase scatter."}
+    {"phaseMotion","PHASE MOTION","Sets how strongly note onsets change Lan's phase scatter."},
+    {"verbTone","TONE","Tilts only the delay and reverb returns from warm to bright."}
 }};
 constexpr std::array<Control,4> noiseControls {{
     {"noiseLevel","LEVEL","Sets the noise oscillator level, shown in dB from silence to 0 dB."},
@@ -487,6 +494,24 @@ void QinLookAndFeel::drawLinearSlider(juce::Graphics& g,int x,int y,int width,in
     { StageLookAndFeel::drawLinearSlider(g,x,y,width,height,sliderPos,minSliderPos,maxSliderPos,style,slider); return; }
     const auto left=float(x+6), right=float(x+width-6), center=float(y)+height*.5f;
     const auto position=std::clamp(sliderPos,left,right);
+    if(slider.getComponentID()=="performanceWheel")
+    {
+        const auto slot=juce::Rectangle<float>(left,center-9.f,right-left,18.f);
+        g.setColour(stageStyle::inset);
+        g.fillRoundedRectangle(slot,4.f);
+        const auto origin=slider.getMinimum()<0 ? slot.getCentreX() : left;
+        g.setColour(plotRed.withAlpha(.28f));
+        g.fillRect(std::min(origin,position),center-6.f,std::abs(origin-position),12.f);
+        g.setColour(knobWhite.withAlpha(.32f));
+        for(int i=1;i<24;++i)
+        {
+            const float half=i%6 ? 2.5f : 6.f;
+            g.drawVerticalLine(juce::roundToInt(left+slot.getWidth()*i/24.f),center-half,center+half);
+        }
+        g.setColour(plotRed);
+        g.fillRoundedRectangle(position-3.f,center-9.f,6.f,18.f,2.f);
+        return;
+    }
     g.setColour(trackColour.brighter(.3f));
     g.fillRoundedRectangle(left,center-2.f,right-left,4.f,2.f);
     g.setColour(accentColour.withAlpha(.72f));
@@ -500,6 +525,38 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
     look.trackColour=juce::Colour(0xff6f7c89);
     look.dialTopColour=knobWhite;
     look.dialBottomColour=juce::Colour(0xff8d9aa7); setLookAndFeel(&look);
+    for(size_t i=0;i<sections.size();++i)
+    {
+        sections[i].setInterceptsMouseClicks(false,true);
+        addAndMakeVisible(sections[i]);
+        auto& button=folds[i];
+        button.setTooltip("Collapse or expand the "+juce::String(panelNames[i])+" section.");
+        button.setColour(juce::TextButton::buttonColourId,stageStyle::inset);
+        button.setColour(juce::TextButton::textColourOffId,highlightRed);
+        button.onClick=[this,i] { folded[i]=!folded[i]; refreshHeight(); resized(); repaint(); };
+        addAndMakeVisible(button);
+    }
+    styleTab(mpeButton,"MPE",0);
+    mpeButton.setTooltip("Enables member-channel pitch bend, pressure and CC74 slide for MPE controllers.");
+    addAndMakeVisible(mpeButton);
+    mpeAttachment=std::make_unique<State::ButtonAttachment>(synth.parameters,"mpe",mpeButton);
+    for(auto* wheel:{&pitchWheel,&modWheel})
+    {
+        wheel->setComponentID("performanceWheel");
+        wheel->setSliderStyle(juce::Slider::LinearHorizontal);
+        wheel->setTextBoxStyle(juce::Slider::NoTextBox,false,0,0);
+        wheel->setRange(wheel==&pitchWheel ? -1. : 0.,1.);
+        wheel->setDoubleClickReturnValue(true,0.);
+        addAndMakeVisible(wheel);
+    }
+    pitchWheel.setScrollWheelEnabled(false);
+    pitchWheel.setName("Pitch wheel");
+    modWheel.setName("Modulation wheel");
+    pitchWheel.setTooltip("Bends pitch two semitones in either direction and springs back on release.");
+    modWheel.setTooltip("Adds up to half a semitone of vibrato at 5.5 Hz, following MIDI CC1.");
+    pitchWheel.onValueChange=[this] { processor.performance.pitch=float(pitchWheel.getValue()); };
+    pitchWheel.onDragEnd=[this] { pitchWheel.setValue(0.,juce::sendNotificationSync); };
+    modWheel.onValueChange=[this] { processor.performance.mod=float(modWheel.getValue()); };
     comparison.attach (synth.parameters, [this] { refreshPresetName(); repaint(); });
     addAndMakeVisible (comparison);
     addAndMakeVisible(titleHint);
@@ -633,7 +690,7 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
     };
     slideTime.updateText(); slideShape.updateText();
     slideShape.onValueChange=[this]
-    { repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{glidePlotX,glidePlotY,glidePlotSize,glidePlotSize})); };
+    { repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{glidePlotX,glidePlotY+sectionOffset(1),glidePlotSize,glidePlotSize})); };
     updatePlayAvailability();
     for(size_t i=0;i<oscillatorTabs.size();++i)
     {
@@ -925,6 +982,8 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
         editorTooltips::setHint(slider,label,controls[i].hint);
         if(i<18 && i%6==2) slider.onValueChange=[this]{repaint();};
     }
+    sliders[44].setSliderStyle(juce::Slider::LinearHorizontal);
+    sliders[44].setTextBoxStyle(juce::Slider::TextBoxRight,false,48,17);
     sliders[30].setSliderStyle(juce::Slider::LinearHorizontal);
     sliders[30].setTextBoxStyle(juce::Slider::TextBoxRight,false,42,18);
     sliders[30].setColour(juce::Slider::thumbColourId,accent);
@@ -950,7 +1009,7 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
         addAndMakeVisible(slider);
         curveAttachments[i]=std::make_unique<State::SliderAttachment>(synth.parameters,curveIds[i],slider);
         slider.onValueChange=[this]
-        { repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{444,376,240,254})); };
+        { repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{444,376+sectionOffset(3),240,254})); };
     }
     envelopeMergeLabel.setText("MERGE",juce::dontSendNotification);
     envelopeMergeLabel.setFont(juce::FontOptions(9.f));
@@ -991,7 +1050,7 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
         slider.setColour(juce::Slider::thumbColourId,accent);
         slider.onValueChange=[this,i]
         {
-            const auto area=i<30 ? juce::Rectangle<int>(444,376,240,254) : juce::Rectangle<int>(444,90,240,278);
+            const auto area=i<30 ? juce::Rectangle<int>(444,376+sectionOffset(3),240,254) : juce::Rectangle<int>(444,90,240,278);
             repaint(editorScaling::repaintArea(*this,designWidth,designHeight,area));
             if(i==24) repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{444,90,240,278}));
         };
@@ -1021,6 +1080,8 @@ QinSynthEditor::QinSynthEditor(QinSynthProcessor& synth)
         };
         sliders[size_t(index)].updateText();
     }
+    sliders[44].setSliderStyle(juce::Slider::LinearHorizontal);
+    sliders[44].setTextBoxStyle(juce::Slider::TextBoxRight,false,48,17);
     sliders[30].setSliderStyle(juce::Slider::LinearHorizontal);
     sliders[30].setTextBoxStyle(juce::Slider::TextBoxRight,false,42,18);
     sliders[24].textFromValueFunction=[](double value)
@@ -1194,7 +1255,7 @@ void QinSynthEditor::updateEnvelopeTimePresentation()
     constexpr std::array<const char*,3> timeIds {"ampTimesFive","fltTimesFive","modTimesFive"};
     lastTimesFive=processor.parameters.getRawParameterValue(timeIds[size_t(currentEnvelope)])->load()>=.5f;
     for(const auto index:{18,19,21,22,23,25,26,27,29}) sliders[size_t(index)].updateText();
-    repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{444,376,240,254}));
+    repaint(editorScaling::repaintArea(*this,designWidth,designHeight,{444,376+sectionOffset(3),240,254}));
 }
 void QinSynthEditor::updateDrivePreview()
 {
@@ -1228,6 +1289,9 @@ void QinSynthEditor::updateDrivePreview()
 }
 void QinSynthEditor::timerCallback()
 {
+    refreshHeight();
+    if(!pitchWheel.isMouseButtonDown()) pitchWheel.setValue(processor.performance.pitch.load(),juce::dontSendNotification);
+    if(!modWheel.isMouseButtonDown()) modWheel.setValue(processor.performance.mod.load(),juce::dontSendNotification);
     if(tuningPanel.isVisible()) refreshScale();
     if(processor.getPresetStateEpoch()!=lastPresetStateEpoch) refreshPresetName();
     updateDriveCutRings();
@@ -1544,6 +1608,23 @@ void QinSynthEditor::updateVisibility()
     for(size_t i=0;i<driveCutSliders.size();++i)
     { driveCutSliders[i].setVisible(currentFxSection==0); driveCutLabels[i].setVisible(currentFxSection==0); }
 }
+int QinSynthEditor::sectionOffset(size_t index) const
+{
+    return index%2 && folded[index-1] ? foldedHeight-panels[index-1].getHeight() : 0;
+}
+void QinSynthEditor::refreshHeight()
+{
+    int next=0;
+    for(size_t i=1;i<sections.size();i+=2)
+        next=std::max(next,panels[i].getY()+sectionOffset(i)+(folded[i] ? foldedHeight : panels[i].getHeight())+10);
+    if(browser.isVisible() || tuningPanel.isVisible()) next=640;
+    if(next==designHeight) return;
+    const auto width=getWidth();
+    designHeight=next;
+    if(auto* c=getConstrainer()) c->setFixedAspectRatio(double(designWidth)/designHeight);
+    setResizeLimits(designWidth/2,designHeight/2,1104,juce::roundToInt(1.2*designHeight));
+    setSize(width,juce::roundToInt(double(width)*designHeight/designWidth));
+}
 void QinSynthEditor::resized()
 {
     titleHint.layoutHeading (JucePlugin_Name, 16, 195);
@@ -1593,7 +1674,7 @@ void QinSynthEditor::resized()
         fmAmountLabels[size_t(i)].setBounds(327,376,86,15);
         fmAmountSliders[size_t(i)].setBounds(327,391,86,65);
     }
-    setCompactButtonBounds(noiseButton,363,101,55,27);
+    setCompactButtonBounds(noiseButton,360,101,48,27);
     noiseStyleLabel.setBounds(34,146,118,15); noiseStyle.setBounds(34,162,154,27);
     for(size_t i=0;i<noiseSliders.size();++i)
     {
@@ -1615,7 +1696,7 @@ void QinSynthEditor::resized()
     for(auto& slider:envelopeMergeSliders) slider.setBounds(505,575,168,20);
     labels[30].setBounds(455,599,72,10); sliders[30].setBounds(455,609,72,17);
     modTargetLabel.setBounds(531,599,138,10); modTarget.setBounds(531,609,138,17);
-    filterType.setBounds(454,103,215,28);
+    filterType.setBounds(454,103,201,28);
     for(int index=31;index<=34;++index)
     {
         const auto y=207+(index-31)*30;
@@ -1626,7 +1707,7 @@ void QinSynthEditor::resized()
     filterMergeSlider.setBounds(455,342,218,20);
     resonanceIndicator.setBounds(sliders[32].getBounds());
     resonanceIndicator.toFront(false);
-    for(int i=0;i<2;++i) setCompactButtonBounds(fxTabs[size_t(i)],703+i*97,103,92,27);
+    for(int i=0;i<2;++i) setCompactButtonBounds(fxTabs[size_t(i)],697+i*88,103,89,27);
     setCompactButtonBounds(syncButton,752,137,44,18);
     verbNoteSlider.setBounds(714,158,74,75);
     driveModeLabel.setBounds(706,145,90,14); driveMode.setBounds(706,159,90,79);
@@ -1646,7 +1727,13 @@ void QinSynthEditor::resized()
         labels[size_t(i)].setBounds(x,y,90,14); sliders[size_t(i)].setBounds(x+8,y+13,74,75);
     }
     labels[38].setBounds(706,145,42,14);
+    labels[44].setBounds(706,439,188,12);
+    sliders[44].setBounds(710,453,180,22);
+    pitchWheel.setBounds(510,15,126,26);
+    modWheel.setBounds(700,15,126,26);
+    mpeButton.setBounds(843,17,59,22);
     const auto scale=editorScaling::transform(*this,designWidth,designHeight);
+    pitchWheel.setTransform(scale); modWheel.setTransform(scale); mpeButton.setTransform(scale);
     comparison.setTransform (scale);
     titleHint.setTransform(scale);
     presetMenuButton.setTransform(scale);
@@ -1703,6 +1790,32 @@ void QinSynthEditor::resized()
     for(auto& label:waveLabels) label.setTransform(scale);
     for(auto* box:{&filterType,&modTarget}) box->setTransform(scale);
     modTargetLabel.setTransform(scale);
+    // Assign controls by their original panel, before moving either lower row.
+    // Child tab visibility stays intact while an entire section is hidden.
+    for(size_t i=0;i<sections.size();++i)
+    {
+        auto& layer=sections[i];
+        layer.setBounds(getLocalBounds());
+        if(!layer.getNumChildComponents())
+            for(int j=getNumChildComponents();--j>=0;)
+            {
+                auto* c=getChildComponent(j);
+                if(c!=&tuningPanel && c!=&browser && c!=&modulationOverlay && c!=&dimmer
+                   && panels[i].contains(c->getBounds()) && !c->getBounds().isEmpty())
+                    layer.addChildComponent(c,0);
+            }
+        layer.setVisible(!folded[i]);
+        for(auto* c:layer.getChildren())
+            c->setTopLeftPosition(c->getX(),c->getY()+sectionOffset(i));
+        auto area=panels[i].translated(0,sectionOffset(i));
+        auto& button=folds[i];
+        button.setButtonText(folded[i] ? "+  "+juce::String(panelNames[i]) : juce::String::charToString(0x2212));
+        button.setTitle((folded[i] ? "Expand " : "Collapse ")+juce::String(panelNames[i]));
+        if(folded[i]) button.setBounds(area.withHeight(foldedHeight).reduced(6,5));
+        else button.setBounds(area.getRight()-25,area.getY()+(i%2 ? 5 : 15),19,19);
+        button.setTransform(scale);
+    }
+    modulationOverlay.setVisible(false);
     if(tuningPanel.isVisible()) tuningPanel.toFront(false);
     modulationOverlay.toFront(false);
     if(browser.isVisible()) browser.toFront(false);
@@ -1716,263 +1829,283 @@ void QinSynthEditor::paint(juce::Graphics& g)
     titleHint.drawHeading (g, plotRed, stageStyle::foreground);
 
     g.setColour(highlightRed); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
-    stageStyle::drawPanel(g,{16,90,420,398},panelRed);
-    stageStyle::drawPanel(g,{16,496,420,134},panelRed);
-    stageStyle::drawPanel(g,{444,90,240,278},panelRed);
-    stageStyle::drawPanel(g,{444,376,240,254},panelRed);
-    stageStyle::drawPanel(g,{692,90,212,398},panelRed);
-    stageStyle::drawPanel(g,{692,496,212,134},panelRed);
-    g.setColour(accent); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
-    g.drawText("PLAY",30,499,120,20,juce::Justification::centredLeft);
-    const juce::Rectangle<float> glidePlot(glidePlotX,glidePlotY,glidePlotSize,glidePlotSize);
-    g.setColour(secondaryRed); g.setFont(juce::FontOptions(9.f));
-    g.setColour(stageStyle::inset); g.fillRoundedRectangle(glidePlot,5);
-    const auto curveLeft=glidePlot.getX()+5.f, curveRight=glidePlot.getRight()-5.f;
-    const auto curveTop=glidePlot.getY()+5.f, curveBottom=glidePlot.getBottom()-5.f;
-    g.setColour(stageStyle::grid.withAlpha(.48f));
-    g.drawLine(curveLeft,curveBottom,curveRight,curveTop,.8f);
-    g.drawLine(curveLeft,glidePlot.getCentreY(),curveRight,glidePlot.getCentreY(),.6f);
-    g.drawLine(glidePlot.getCentreX(),curveTop,glidePlot.getCentreX(),curveBottom,.6f);
-    const auto glideShapeValue=std::clamp(float(slideShape.getValue())*.01f,0.f,1.f);
-    juce::Path glidePath;
-    for(int point=0;point<=64;++point)
+    g.drawText("PITCH",450,15,56,26,juce::Justification::centredRight);
+    g.drawText("MOD",645,15,51,26,juce::Justification::centredRight);
+    for(size_t i=0;i<sections.size();++i)
     {
-        const auto t=float(point)/64.f;
-        const auto x=curveLeft+(curveRight-curveLeft)*t;
-        const auto y=curveBottom-(curveBottom-curveTop)*qin::legatoCurve(t,glideShapeValue);
-        if(point==0) glidePath.startNewSubPath(x,y); else glidePath.lineTo(x,y);
+        auto area=panels[i].translated(0,sectionOffset(i));
+        if(folded[i]) area.setHeight(foldedHeight);
+        stageStyle::drawPanel(g,area.toFloat(),panelRed);
     }
-    g.setColour(curveBlue.withAlpha(.2f)); g.strokePath(glidePath,juce::PathStrokeType(4.f));
-    g.setColour(curveBlue); g.strokePath(glidePath,juce::PathStrokeType(1.8f));
-    g.setColour(accent);
-    g.setFont(juce::FontOptions(12.f).withStyle("bold"));
-    g.drawText("OUTPUT",706,499,120,20,juce::Justification::centredLeft);
+    if(!folded[1])
+    {
+        juce::Graphics::ScopedSaveState playState(g);
+        g.addTransform(juce::AffineTransform::translation(0.f,float(sectionOffset(1))));
+        g.setColour(accent); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
+        g.drawText("PLAY",30,499,120,20,juce::Justification::centredLeft);
+        const juce::Rectangle<float> glidePlot(glidePlotX,glidePlotY,glidePlotSize,glidePlotSize);
+        g.setColour(secondaryRed); g.setFont(juce::FontOptions(9.f));
+        g.setColour(stageStyle::inset); g.fillRoundedRectangle(glidePlot,5);
+        const auto curveLeft=glidePlot.getX()+5.f, curveRight=glidePlot.getRight()-5.f;
+        const auto curveTop=glidePlot.getY()+5.f, curveBottom=glidePlot.getBottom()-5.f;
+        g.setColour(stageStyle::grid.withAlpha(.48f));
+        g.drawLine(curveLeft,curveBottom,curveRight,curveTop,.8f);
+        g.drawLine(curveLeft,glidePlot.getCentreY(),curveRight,glidePlot.getCentreY(),.6f);
+        g.drawLine(glidePlot.getCentreX(),curveTop,glidePlot.getCentreX(),curveBottom,.6f);
+        const auto glideShapeValue=std::clamp(float(slideShape.getValue())*.01f,0.f,1.f);
+        juce::Path glidePath;
+        for(int point=0;point<=64;++point)
+        {
+            const auto t=float(point)/64.f;
+            const auto x=curveLeft+(curveRight-curveLeft)*t;
+            const auto y=curveBottom-(curveBottom-curveTop)*qin::legatoCurve(t,glideShapeValue);
+            if(point==0) glidePath.startNewSubPath(x,y); else glidePath.lineTo(x,y);
+        }
+        g.setColour(curveBlue.withAlpha(.2f)); g.strokePath(glidePath,juce::PathStrokeType(4.f));
+        g.setColour(curveBlue); g.strokePath(glidePath,juce::PathStrokeType(1.8f));
+    }
+    if(!folded[5])
+    {
+        g.setColour(accent); g.setFont(juce::FontOptions(12.f).withStyle("bold"));
+        g.drawText("OUTPUT",706,499+sectionOffset(5),120,20,juce::Justification::centredLeft);
+    }
     const juce::Rectangle<float> filterPlot(455,138,218,54), envelopePlot(455,409,218,45);
-    for(const auto plot:{filterPlot,envelopePlot})
+    const auto drawGrid=[&](juce::Rectangle<float> plot)
     {
         g.setColour(stageStyle::inset); g.fillRoundedRectangle(plot,4);
         g.setColour(stageStyle::grid.withAlpha(.7f));
         g.drawHorizontalLine(juce::roundToInt(plot.getCentreY()),plot.getX(),plot.getRight());
-    }
-    const auto envIndex=size_t(18+currentEnvelope*4);
-    const auto timeScale=(currentEnvelope==1 ? .001f : 1.f)
-        *(timesFiveButtons[size_t(currentEnvelope)].getToggleState() ? 5.f : 1.f);
-    const auto attack=std::min(25.f,float(sliders[envIndex].getValue())*timeScale);
-    const auto decay=std::min(25.f,float(sliders[envIndex+1].getValue())*timeScale);
-    const auto sustain=std::clamp(float(sliders[envIndex+2].getValue())*.01f,0.f,1.f);
-    const auto release=std::min(25.f,float(sliders[envIndex+3].getValue())*timeScale);
-    const auto envelopeTimeScale=currentEnvelope==1 ? 1.f : 5.f;
-    const std::array<float,4> spans {attack*(currentEnvelope==1 ? 1.f : 6.9f),
-                                      decay*envelopeTimeScale,.3f,release*envelopeTimeScale};
-    float total=0;
-    for(const auto span:spans) total+=span;
-    const auto plotLeft=envelopePlot.getX()+5.f, plotWidth=envelopePlot.getWidth()-10.f;
-    const auto levelY=[&envelopePlot](float level)
-    { return envelopePlot.getBottom()-16.f-(envelopePlot.getHeight()-21.f)*level; };
-    juce::Path envelopePath; envelopePath.startNewSubPath(plotLeft,levelY(0));
-    auto boundary=plotLeft;
-    const auto curve=std::clamp(float(curveSliders[size_t(currentEnvelope)].getValue())*.01f,-1.f,1.f);
-    for(size_t stage=0;stage<4;++stage)
+    };
+    if(!folded[3])
     {
-        const auto width=plotWidth*spans[stage]/total;
-        for(int point=1;point<=16;++point)
+        juce::Graphics::ScopedSaveState envState(g);
+        g.addTransform(juce::AffineTransform::translation(0.f,float(sectionOffset(3))));
+        drawGrid(envelopePlot);
+        const auto envIndex=size_t(18+currentEnvelope*4);
+        const auto timeScale=(currentEnvelope==1 ? .001f : 1.f)
+            *(timesFiveButtons[size_t(currentEnvelope)].getToggleState() ? 5.f : 1.f);
+        const auto attack=std::min(25.f,float(sliders[envIndex].getValue())*timeScale);
+        const auto decay=std::min(25.f,float(sliders[envIndex+1].getValue())*timeScale);
+        const auto sustain=std::clamp(float(sliders[envIndex+2].getValue())*.01f,0.f,1.f);
+        const auto release=std::min(25.f,float(sliders[envIndex+3].getValue())*timeScale);
+        const auto envelopeTimeScale=currentEnvelope==1 ? 1.f : 5.f;
+        const std::array<float,4> spans {attack*(currentEnvelope==1 ? 1.f : 6.9f),
+                                          decay*envelopeTimeScale,.3f,release*envelopeTimeScale};
+        float total=0;
+        for(const auto span:spans) total+=span;
+        const auto plotLeft=envelopePlot.getX()+5.f, plotWidth=envelopePlot.getWidth()-10.f;
+        const auto levelY=[&envelopePlot](float level)
+        { return envelopePlot.getBottom()-16.f-(envelopePlot.getHeight()-21.f)*level; };
+        juce::Path envelopePath; envelopePath.startNewSubPath(plotLeft,levelY(0));
+        auto boundary=plotLeft;
+        const auto curve=std::clamp(float(curveSliders[size_t(currentEnvelope)].getValue())*.01f,-1.f,1.f);
+        for(size_t stage=0;stage<4;++stage)
         {
-            const auto t=float(point)/16.f;
-            const auto slope=stage==0 ? 6.9f : 5.f;
-            const auto base=(1.f-std::exp(-slope*t))/(1.f-std::exp(-slope));
-            const auto shaped=std::pow(base,std::exp2(curve*2.f));
-            const auto level=stage==0 ? shaped
-                : stage==1 ? 1.f-(1.f-sustain)*shaped
-                : stage==2 ? sustain : sustain*(1.f-shaped);
-            envelopePath.lineTo(boundary+width*t,levelY(level));
+            const auto width=plotWidth*spans[stage]/total;
+            for(int point=1;point<=16;++point)
+            {
+                const auto t=float(point)/16.f;
+                const auto slope=stage==0 ? 6.9f : 5.f;
+                const auto base=(1.f-std::exp(-slope*t))/(1.f-std::exp(-slope));
+                const auto shaped=std::pow(base,std::exp2(curve*2.f));
+                const auto level=stage==0 ? shaped
+                    : stage==1 ? 1.f-(1.f-sustain)*shaped
+                    : stage==2 ? sustain : sustain*(1.f-shaped);
+                envelopePath.lineTo(boundary+width*t,levelY(level));
+            }
+            boundary+=width;
+            if(stage<3) { g.setColour(stageStyle::grid); g.drawVerticalLine(juce::roundToInt(boundary),envelopePlot.getY()+3,envelopePlot.getBottom()-16); }
         }
-        boundary+=width;
-        if(stage<3) { g.setColour(stageStyle::grid); g.drawVerticalLine(juce::roundToInt(boundary),envelopePlot.getY()+3,envelopePlot.getBottom()-16); }
+        juce::Path envelopeFill=envelopePath;
+        envelopeFill.lineTo(envelopePlot.getRight()-5.f,levelY(0));
+        envelopeFill.lineTo(plotLeft,levelY(0)); envelopeFill.closeSubPath();
+        g.setColour(curveBlue.withAlpha(.16f)); g.fillPath(envelopeFill);
+        panelSurface::glow(g,envelopePath,curveBlue,1.7f);
+        g.setColour(secondaryRed); g.setFont(juce::FontOptions(8.f));
+        g.drawText("0",459,443,28,10,juce::Justification::centredLeft);
+        g.drawText(juce::String(total*.5f,1)+"s",536,443,56,10,juce::Justification::centred);
+        g.drawText(juce::String(total,1)+"s",617,443,51,10,juce::Justification::centredRight);
     }
-    juce::Path envelopeFill=envelopePath;
-    envelopeFill.lineTo(envelopePlot.getRight()-5.f,levelY(0));
-    envelopeFill.lineTo(plotLeft,levelY(0)); envelopeFill.closeSubPath();
-    g.setColour(curveBlue.withAlpha(.16f)); g.fillPath(envelopeFill);
-    panelSurface::glow(g,envelopePath,curveBlue,1.7f);
-    g.setColour(secondaryRed); g.setFont(juce::FontOptions(8.f));
-    g.drawText("0",459,443,28,10,juce::Justification::centredLeft);
-    g.drawText(juce::String(total*.5f,1)+"s",536,443,56,10,juce::Justification::centred);
-    g.drawText(juce::String(total,1)+"s",617,443,51,10,juce::Justification::centredRight);
-    const auto filterMode=std::max(0,filterType.getSelectedId()-1);
-    const auto baseCutoff=float(sliders[31].getValue());
-    const auto resonance=resonanceModulated ? liveResonance
-        : std::clamp(float(sliders[32].getValue())*.01f,0.f,1.f);
-    const auto keyFollow=std::clamp(float(sliders[33].getValue())*.01f,0.f,1.f);
-    const auto envelopeAmount=std::clamp(float(sliders[34].getValue())*.01f,-1.f,1.f);
-    const auto fltSustain=std::clamp(float(sliders[24].getValue())*.01f,0.f,1.f);
-    // C5 makes key follow visible; the solid trace shows the held envelope,
-    // while the faint trace shows its peak at the start of a note.
-    const auto heldCutoff=std::clamp(baseCutoff*std::exp2(keyFollow+QinSynthProcessor::filterEnvOctaves*envelopeAmount*fltSustain),30.f,18000.f);
-    const auto peakCutoff=std::clamp(baseCutoff*std::exp2(keyFollow+QinSynthProcessor::filterEnvOctaves*envelopeAmount),30.f,18000.f);
-    const auto trace=[&](float cutoff)
+    if(!folded[2])
     {
-        juce::Path path;
-        for(int point=0;point<=128;++point)
+        drawGrid(filterPlot);
+        const auto filterMode=std::max(0,filterType.getSelectedId()-1);
+        const auto baseCutoff=float(sliders[31].getValue());
+        const auto resonance=resonanceModulated ? liveResonance
+            : std::clamp(float(sliders[32].getValue())*.01f,0.f,1.f);
+        const auto keyFollow=std::clamp(float(sliders[33].getValue())*.01f,0.f,1.f);
+        const auto envelopeAmount=std::clamp(float(sliders[34].getValue())*.01f,-1.f,1.f);
+        const auto fltSustain=std::clamp(float(sliders[24].getValue())*.01f,0.f,1.f);
+        // C5 makes key follow visible; the solid trace shows the held envelope,
+        // while the faint trace shows its peak at the start of a note.
+        const auto heldCutoff=std::clamp(baseCutoff*std::exp2(keyFollow+QinSynthProcessor::filterEnvOctaves*envelopeAmount*fltSustain),30.f,18000.f);
+        const auto peakCutoff=std::clamp(baseCutoff*std::exp2(keyFollow+QinSynthProcessor::filterEnvOctaves*envelopeAmount),30.f,18000.f);
+        const auto trace=[&](float cutoff)
         {
-            const auto proportion=float(point)/128.f;
-            const auto hz=40.f*std::pow(450.f,proportion);
-            const auto magnitude=filterMagnitude(filterMode,hz,cutoff,resonance);
-            const auto db=20.f*std::log10(std::max(magnitude,1.e-5f));
-            const auto x=filterPlot.getX()+3.f+(filterPlot.getWidth()-6.f)*proportion;
-            const auto y=filterPlot.getY()+4.f+(filterPlot.getHeight()-8.f)*std::clamp((30.f-db)/78.f,0.f,1.f);
-            if(point==0) path.startNewSubPath(x,y); else path.lineTo(x,y);
-        }
-        return path;
-    };
-    if(liveCutoff>0)
-    {
-        g.setColour(curveBlue.withAlpha(.38f)); g.strokePath(trace(heldCutoff),juce::PathStrokeType(1.f));
-        panelSurface::glow(g,trace(liveCutoff),curveBlue,1.8f);
-    }
-    else
-    {
-        if(std::abs(peakCutoff-heldCutoff)>1.f)
-        { g.setColour(curveBlue.withAlpha(.42f)); g.strokePath(trace(peakCutoff),juce::PathStrokeType(1.f)); }
-        panelSurface::glow(g,trace(heldCutoff),curveBlue,1.6f);
-    }
-    g.setColour(secondaryRed); g.setFont(juce::FontOptions(8.f));
-    for(const auto frequency:{100.f,1000.f,10000.f})
-    {
-        const auto x=filterPlot.getX()+3.f+(filterPlot.getWidth()-6.f)
-            *std::log(frequency/40.f)/std::log(450.f);
-        g.setColour(stageStyle::grid.withAlpha(.55f));
-        g.drawVerticalLine(juce::roundToInt(x),filterPlot.getY()+12.f,filterPlot.getBottom()-13.f);
-        g.setColour(secondaryRed);
-        g.drawText(frequency<1000 ? "100" : frequency<10000 ? "1k" : "10k",
-                   juce::roundToInt(x)-15,194,30,11,juce::Justification::centred);
-    }
-    g.setColour(secondaryRed); g.setFont(juce::FontOptions(9.f));
-    const juce::Rectangle<float> oscPlot(oscPlotX,oscPlotY,oscPlotWidth,oscPlotHeight);
-    g.setColour(stageStyle::inset); g.fillRoundedRectangle(oscPlot,6);
-    for(int line=1;line<4;++line)
-    { g.setColour(stageStyle::grid); g.drawHorizontalLine(juce::roundToInt(oscPlotY+line*oscPlotHeight*.25f),oscPlotX,oscPlotX+oscPlotWidth); }
-    const auto previewPrefix=currentOscillator==3 ? juce::String("noise")
-        : "osc"+juce::String(currentOscillator+1);
-    const auto liveOscMod=visualMod;
-    const auto liveOscRoute=liveOscMod.target>=qin::legacyModTargetCount
-        && liveOscMod.target<qin::legacyModTargetCount+qin::continuousModTargetCount
-        ? juce::String(qin::continuousModTargets[liveOscMod.target-qin::legacyModTargetCount].id)
-        : juce::String();
-    const auto effective=[&](const juce::String& id)
-    {
-        const auto* raw=processor.parameters.getRawParameterValue(id);
-        const auto base=raw!=nullptr ? raw->load(std::memory_order_relaxed) : 0.f;
-        if(id!=liveOscRoute) return base;
-        const auto* parameter=processor.parameters.getParameter(id);
-        return parameter!=nullptr ? parameter->convertFrom0to1(liveOscMod.normalized) : base;
-    };
-    const auto oscillator=currentOscillator<3;
-    const auto level=std::clamp(effective(previewPrefix+"Level")*.01f,0.f,1.f);
-    const auto wavePosition=oscillator ? qin::clampWavePosition(
-        effective(previewPrefix+"WaveX")*.01f,effective(previewPrefix+"WaveY")*.01f)
-        : qin::WavePosition {};
-    const auto waveMix=oscillator ? qin::waveWeights(wavePosition)
-        : std::array<float,4>{1.f,0.f,0.f,0.f};
-    const auto dutyShape=qin::makeDutyShape(oscillator
-        ? effective(previewPrefix+"Duty")*.01f : .5f);
-    const auto unison=oscillator ? std::clamp(juce::roundToInt(effective(previewPrefix+"Unison")),1,8) : 1;
-    const auto detune=oscillator ? effective(previewPrefix+"Detune") : 0.f;
-    const auto detuneShape=oscillator ? effective(previewPrefix+"DetuneShape")*.01f : 0.f;
-    const auto spread=oscillator ? effective(previewPrefix+"Spread")*.01f : 0.f;
-    const auto pan=effective(previewPrefix+"Pan")*.01f;
-    const auto fmSource=oscillator ? juce::roundToInt(effective(previewPrefix+"FmSource")) : 0;
-    const auto fmAmount=oscillator ? effective(previewPrefix+"FmAmount")*.01f : 0.f;
-    const auto sampleWave=[](float phase,const std::array<float,4>& weights,const qin::DutyShape& shape)
-    {
-        phase-=std::floor(phase);
-        const auto sine=weights[3]==0.f ? 0.f
-            : weights[3]*std::sin(2.f*juce::MathConstants<float>::pi*phase);
-        return float(weights[0]*qin::dutySaw(phase,shape)
-            +weights[1]*qin::dutyPulse(phase,shape)
-            +weights[2]*qin::dutyTriangle(phase,shape)
-            +sine);
-    };
-    std::array<float,4> sourceMix {};
-    qin::DutyShape sourceDuty {};
-    if(fmSource>=1 && fmSource<=3)
-    {
-        const auto sourcePrefix="osc"+juce::String(fmSource);
-        sourceMix=qin::waveWeights(qin::clampWavePosition(
-            effective(sourcePrefix+"WaveX")*.01f,effective(sourcePrefix+"WaveY")*.01f));
-        sourceDuty=qin::makeDutyShape(effective(sourcePrefix+"Duty")*.01f);
-    }
-    std::array<float,8> unisonRatios {}, unisonMidGains {};
-    for(int u=0;u<unison;++u)
-    {
-        const auto offset=unison==1 ? 0.f : 2.f*u/float(unison-1)-1.f;
-        unisonRatios[size_t(u)]=float(std::exp2(
-            qin::detunePosition(u,unison,detuneShape)*detune/1200.f));
-        const auto voicePan=std::clamp(pan+offset*.35f*spread,-.98f,.98f);
-        unisonMidGains[size_t(u)]=(std::sqrt((1.f-voicePan)*.5f)
-            +std::sqrt((1.f+voicePan)*.5f))*.70710678f;
-    }
-    juce::Path waveform;
-    uint32_t noisePreviewState=0x87a3d21fu;
-    float pinkPreview=0;
-    float noiseBand=0,noiseLow=0,noiseHighPassLow=0;
-    const auto noiseTune=oscillator ? 0.f : effective("noiseTune");
-    const auto noiseHighPass=oscillator ? 20.f : effective("noiseHpf");
-    const auto noiseCenter=std::clamp(261.63f*std::exp2(noiseTune/12.f),30.f,12000.f);
-    const auto centerStep=1.f-std::exp(-2.f*juce::MathConstants<float>::pi*noiseCenter/48000.f);
-    const auto highPassStep=1.f-std::exp(-2.f*juce::MathConstants<float>::pi*noiseHighPass/48000.f);
-    float carrierPhase=0;
-    for(int point=0;point<=266;++point)
-    {
-        // An unmodulated oscillator covers exactly one cycle. Modulated
-        // oscillators show their effective unison and FM over that period.
-        const auto cycle=oscPreviewPhase(point);
-        noisePreviewState^=noisePreviewState<<13;
-        noisePreviewState^=noisePreviewState>>17;
-        noisePreviewState^=noisePreviewState<<5;
-        const auto white=float(noisePreviewState>>8)*(1.f/8388607.5f)-1.f;
-        pinkPreview=.9f*pinkPreview+.1f*white;
-        const auto style=noiseStyle.getSelectedId();
-        const auto noiseShape=style==2 ? pinkPreview*2.5f
-            : style==3 ? ((noisePreviewState&31u)==0 ? white*2.f : 0.f) : white;
-        float shape=0;
-        if(!oscillator)
+            juce::Path path;
+            for(int point=0;point<=128;++point)
+            {
+                const auto proportion=float(point)/128.f;
+                const auto hz=40.f*std::pow(450.f,proportion);
+                const auto magnitude=filterMagnitude(filterMode,hz,cutoff,resonance);
+                const auto db=20.f*std::log10(std::max(magnitude,1.e-5f));
+                const auto x=filterPlot.getX()+3.f+(filterPlot.getWidth()-6.f)*proportion;
+                const auto y=filterPlot.getY()+4.f+(filterPlot.getHeight()-8.f)*std::clamp((30.f-db)/78.f,0.f,1.f);
+                if(point==0) path.startNewSubPath(x,y); else path.lineTo(x,y);
+            }
+            return path;
+        };
+        if(liveCutoff>0)
         {
-            noiseBand+=centerStep*(noiseShape-noiseBand);
-            noiseLow+=centerStep*(noiseBand-noiseLow);
-            const auto band=noiseBand-noiseLow;
-            noiseHighPassLow+=highPassStep*(band-noiseHighPassLow);
-            const auto midGain=(std::sqrt((1.f-pan)*.5f)
-                +std::sqrt((1.f+pan)*.5f))*.70710678f;
-            shape=std::clamp((band-noiseHighPassLow)*15.f,-1.f,1.f)*level*midGain;
+            g.setColour(curveBlue.withAlpha(.38f)); g.strokePath(trace(heldCutoff),juce::PathStrokeType(1.f));
+            panelSurface::glow(g,trace(liveCutoff),curveBlue,1.8f);
         }
         else
         {
-            const auto source=fmSource==4 ? noiseShape
-                : fmSource>=1 && fmSource<=3 ? sampleWave(cycle,sourceMix,sourceDuty) : 0.f;
-            if(point>0) carrierPhase+=(1.f+fmAmount*std::clamp(source,-1.f,1.f))/266.f;
-            for(int u=0;u<unison;++u)
-            {
-                const auto ratio=unisonRatios[size_t(u)];
-                const auto phase=(fmSource>0 ? carrierPhase : cycle)*ratio+15.f*(ratio-1.f);
-                shape+=sampleWave(phase,waveMix,dutyShape)*unisonMidGains[size_t(u)]*level/unison;
-            }
+            if(std::abs(peakCutoff-heldCutoff)>1.f)
+            { g.setColour(curveBlue.withAlpha(.42f)); g.strokePath(trace(peakCutoff),juce::PathStrokeType(1.f)); }
+            panelSurface::glow(g,trace(heldCutoff),curveBlue,1.6f);
         }
-        const auto x=oscPlotX+2.f+(oscPlotWidth-4.f)*float(point)/266.f;
-        const auto y=oscPlot.getCentreY()-40.f*shape;
-        if(point==0) waveform.startNewSubPath(x,y); else waveform.lineTo(x,y);
+        g.setColour(secondaryRed); g.setFont(juce::FontOptions(8.f));
+        for(const auto frequency:{100.f,1000.f,10000.f})
+        {
+            const auto x=filterPlot.getX()+3.f+(filterPlot.getWidth()-6.f)
+                *std::log(frequency/40.f)/std::log(450.f);
+            g.setColour(stageStyle::grid.withAlpha(.55f));
+            g.drawVerticalLine(juce::roundToInt(x),filterPlot.getY()+12.f,filterPlot.getBottom()-13.f);
+            g.setColour(secondaryRed);
+            g.drawText(frequency<1000 ? "100" : frequency<10000 ? "1k" : "10k",
+                       juce::roundToInt(x)-15,194,30,11,juce::Justification::centred);
+        }
     }
-    g.setColour(curveBlue.withAlpha(.22f)); g.strokePath(waveform,juce::PathStrokeType(4));
-    g.setColour(curveBlue); g.strokePath(waveform,juce::PathStrokeType(1.5f));
-    if(liveOscRoute.startsWith(previewPrefix))
+    if(!folded[0])
     {
-        const auto parameterName=liveOscRoute.substring(previewPrefix.length()).toUpperCase();
-        g.setColour(curveBlue.withAlpha(.9f));
-        g.setFont(juce::FontOptions(8.f).withStyle("bold"));
-        g.drawText("MOD "+parameterName+" "+juce::String(effective(liveOscRoute),1),
-            oscPlotX+5,oscPlotY+3,oscPlotWidth-10,11,juce::Justification::centredRight);
+        const juce::Rectangle<float> oscPlot(oscPlotX,oscPlotY,oscPlotWidth,oscPlotHeight);
+        g.setColour(stageStyle::inset); g.fillRoundedRectangle(oscPlot,6);
+        for(int line=1;line<4;++line)
+        { g.setColour(stageStyle::grid); g.drawHorizontalLine(juce::roundToInt(oscPlotY+line*oscPlotHeight*.25f),oscPlotX,oscPlotX+oscPlotWidth); }
+        const auto previewPrefix=currentOscillator==3 ? juce::String("noise")
+            : "osc"+juce::String(currentOscillator+1);
+        const auto liveOscMod=visualMod;
+        const auto liveOscRoute=liveOscMod.target>=qin::legacyModTargetCount
+            && liveOscMod.target<qin::legacyModTargetCount+qin::continuousModTargetCount
+            ? juce::String(qin::continuousModTargets[liveOscMod.target-qin::legacyModTargetCount].id)
+            : juce::String();
+        const auto effective=[&](const juce::String& id)
+        {
+            const auto* raw=processor.parameters.getRawParameterValue(id);
+            const auto base=raw!=nullptr ? raw->load(std::memory_order_relaxed) : 0.f;
+            if(id!=liveOscRoute) return base;
+            const auto* parameter=processor.parameters.getParameter(id);
+            return parameter!=nullptr ? parameter->convertFrom0to1(liveOscMod.normalized) : base;
+        };
+        const auto oscillator=currentOscillator<3;
+        const auto level=std::clamp(effective(previewPrefix+"Level")*.01f,0.f,1.f);
+        const auto wavePosition=oscillator ? qin::clampWavePosition(
+            effective(previewPrefix+"WaveX")*.01f,effective(previewPrefix+"WaveY")*.01f)
+            : qin::WavePosition {};
+        const auto waveMix=oscillator ? qin::waveWeights(wavePosition)
+            : std::array<float,4>{1.f,0.f,0.f,0.f};
+        const auto dutyShape=qin::makeDutyShape(oscillator
+            ? effective(previewPrefix+"Duty")*.01f : .5f);
+        const auto unison=oscillator ? std::clamp(juce::roundToInt(effective(previewPrefix+"Unison")),1,8) : 1;
+        const auto detune=oscillator ? effective(previewPrefix+"Detune") : 0.f;
+        const auto detuneShape=oscillator ? effective(previewPrefix+"DetuneShape")*.01f : 0.f;
+        const auto spread=oscillator ? effective(previewPrefix+"Spread")*.01f : 0.f;
+        const auto pan=effective(previewPrefix+"Pan")*.01f;
+        const auto fmSource=oscillator ? juce::roundToInt(effective(previewPrefix+"FmSource")) : 0;
+        const auto fmAmount=oscillator ? effective(previewPrefix+"FmAmount")*.01f : 0.f;
+        const auto sampleWave=[](float phase,const std::array<float,4>& weights,const qin::DutyShape& shape)
+        {
+            phase-=std::floor(phase);
+            const auto sine=weights[3]==0.f ? 0.f
+                : weights[3]*std::sin(2.f*juce::MathConstants<float>::pi*phase);
+            return float(weights[0]*qin::dutySaw(phase,shape)
+                +weights[1]*qin::dutyPulse(phase,shape)
+                +weights[2]*qin::dutyTriangle(phase,shape)
+                +sine);
+        };
+        std::array<float,4> sourceMix {};
+        qin::DutyShape sourceDuty {};
+        if(fmSource>=1 && fmSource<=3)
+        {
+            const auto sourcePrefix="osc"+juce::String(fmSource);
+            sourceMix=qin::waveWeights(qin::clampWavePosition(
+                effective(sourcePrefix+"WaveX")*.01f,effective(sourcePrefix+"WaveY")*.01f));
+            sourceDuty=qin::makeDutyShape(effective(sourcePrefix+"Duty")*.01f);
+        }
+        std::array<float,8> unisonRatios {}, unisonMidGains {};
+        for(int u=0;u<unison;++u)
+        {
+            const auto offset=unison==1 ? 0.f : 2.f*u/float(unison-1)-1.f;
+            unisonRatios[size_t(u)]=float(std::exp2(
+                qin::detunePosition(u,unison,detuneShape)*detune/1200.f));
+            const auto voicePan=std::clamp(pan+offset*spread,-.98f,.98f);
+            unisonMidGains[size_t(u)]=(std::sqrt((1.f-voicePan)*.5f)
+                +std::sqrt((1.f+voicePan)*.5f))*.70710678f;
+        }
+        juce::Path waveform;
+        uint32_t noisePreviewState=0x87a3d21fu;
+        float pinkPreview=0;
+        float noiseBand=0,noiseLow=0,noiseHighPassLow=0;
+        const auto noiseTune=oscillator ? 0.f : effective("noiseTune");
+        const auto noiseHighPass=oscillator ? 20.f : effective("noiseHpf");
+        const auto noiseCenter=std::clamp(261.63f*std::exp2(noiseTune/12.f),30.f,12000.f);
+        const auto centerStep=1.f-std::exp(-2.f*juce::MathConstants<float>::pi*noiseCenter/48000.f);
+        const auto highPassStep=1.f-std::exp(-2.f*juce::MathConstants<float>::pi*noiseHighPass/48000.f);
+        float carrierPhase=0;
+        for(int point=0;point<=266;++point)
+        {
+            // An unmodulated oscillator covers exactly one cycle. Modulated
+            // oscillators show their effective unison and FM over that period.
+            const auto cycle=oscPreviewPhase(point);
+            noisePreviewState^=noisePreviewState<<13;
+            noisePreviewState^=noisePreviewState>>17;
+            noisePreviewState^=noisePreviewState<<5;
+            const auto white=float(noisePreviewState>>8)*(1.f/8388607.5f)-1.f;
+            pinkPreview=.9f*pinkPreview+.1f*white;
+            const auto style=noiseStyle.getSelectedId();
+            const auto noiseShape=style==2 ? pinkPreview*2.5f
+                : style==3 ? ((noisePreviewState&31u)==0 ? white*2.f : 0.f) : white;
+            float shape=0;
+            if(!oscillator)
+            {
+                noiseBand+=centerStep*(noiseShape-noiseBand);
+                noiseLow+=centerStep*(noiseBand-noiseLow);
+                const auto band=noiseBand-noiseLow;
+                noiseHighPassLow+=highPassStep*(band-noiseHighPassLow);
+                const auto midGain=(std::sqrt((1.f-pan)*.5f)
+                    +std::sqrt((1.f+pan)*.5f))*.70710678f;
+                shape=std::clamp((band-noiseHighPassLow)*15.f,-1.f,1.f)*level*midGain;
+            }
+            else
+            {
+                const auto source=fmSource==4 ? noiseShape
+                    : fmSource>=1 && fmSource<=3 ? sampleWave(cycle,sourceMix,sourceDuty) : 0.f;
+                if(point>0) carrierPhase+=(1.f+fmAmount*std::clamp(source,-1.f,1.f))/266.f;
+                for(int u=0;u<unison;++u)
+                {
+                    const auto ratio=unisonRatios[size_t(u)];
+                    const auto phase=(fmSource>0 ? carrierPhase : cycle)*ratio+15.f*(ratio-1.f);
+                    shape+=sampleWave(phase,waveMix,dutyShape)*unisonMidGains[size_t(u)]*level/unison;
+                }
+            }
+            const auto x=oscPlotX+2.f+(oscPlotWidth-4.f)*float(point)/266.f;
+            const auto y=oscPlot.getCentreY()-40.f*shape;
+            if(point==0) waveform.startNewSubPath(x,y); else waveform.lineTo(x,y);
+        }
+        g.setColour(curveBlue.withAlpha(.22f)); g.strokePath(waveform,juce::PathStrokeType(4));
+        g.setColour(curveBlue); g.strokePath(waveform,juce::PathStrokeType(1.5f));
+        if(liveOscRoute.startsWith(previewPrefix))
+        {
+            const auto parameterName=liveOscRoute.substring(previewPrefix.length()).toUpperCase();
+            g.setColour(curveBlue.withAlpha(.9f));
+            g.setFont(juce::FontOptions(8.f).withStyle("bold"));
+            g.drawText("MOD "+parameterName+" "+juce::String(effective(liveOscRoute),1),
+                oscPlotX+5,oscPlotY+3,oscPlotWidth-10,11,juce::Justification::centredRight);
+        }
     }
-    g.setColour(secondaryRed); g.setFont(juce::FontOptions(10.f));
-    if(currentFxSection==0)
+    if(!folded[4] && currentFxSection==0)
     {
         const juce::Rectangle<float> scope{float(driveScopeX),float(driveScopeY),
             float(driveScopeWidth),float(driveScopeHeight)};

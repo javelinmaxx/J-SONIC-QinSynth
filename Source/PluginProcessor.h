@@ -7,6 +7,7 @@
 #include "WaveBlend.h"
 #include "StereoPanLookup.h"
 #include "FmRouting.h"
+#include "Performance.h"
 #include "TuningTable.h"
 #include "ModulationTargets.h"
 #include "../../Shared/DSP/DelayTiming.h"
@@ -52,6 +53,8 @@ public:
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
     const juce::String getName() const override { return JucePlugin_Name; }
+    bool supportsMPE() const override { return true; }
+    qin::Performance performance;
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
@@ -86,9 +89,12 @@ private:
     {
         std::array<std::array<Subvoice,maxUnison>,oscillatorCount> oscillators {};
         std::array<float,oscillatorCount> previousFmOutput {};
+        std::array<double,oscillatorCount> separation {};
         std::array<Envelope,3> env {};
         std::array<float,3> effectiveEnv {};
         std::array<FilterState,2> filter {};
+        qin::Expression expression {}, target {};
+        bool expressionReady=false;
         int note=-1, channel=1;
         uint64_t age=0;
         float velocity=0, pan=0, cutoff=0, onsetGain=0;
@@ -106,7 +112,7 @@ private:
     struct SharedFrame
     {
         std::array<float,3> sharedValues, merge;
-        float modDepth;
+        float modDepth, vibrato;
         std::array<float,oscillatorCount> fmDepth;
         std::array<std::array<double,maxUnison>,oscillatorCount> detuneRatios;
         std::array<std::array<float,4>,oscillatorCount> waveMixes;
@@ -150,7 +156,8 @@ private:
         bool noise=false, transformer=false, polyLegato=false;
         float slideMs=80, slideShape=.5f;
         float verbTime=180, verbDecay=3, verbScatter=.7f, verbMix=.2f;
-        bool verbSync=false;
+        float tone=0;
+        bool verbSync=false, mpe=false;
         int verbNote=lan::defaultNote;
         float tapMotion=.5f, phaseMotion=.5f;
     };
@@ -214,6 +221,9 @@ private:
     float glideShapeSmoothing=.002f;
     float waveSmoothing=.002f;
     float onsetTap=0, onsetPhase=0;
-    bool sustain=false;
+    double vibratoPhase=0;
+    std::array<bool,17> pedals {};
+    bool sustained(int channel) const noexcept
+    { return pedals[size_t(channel)] || pedals[size_t(performance.master(channel))]; }
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(QinSynthProcessor)
 };

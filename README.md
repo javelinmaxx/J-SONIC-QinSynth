@@ -31,6 +31,24 @@ The editor uses red panels on a black background, red knob and slider accents, a
 Click the preset name to open the [preset library](#preset-library).
 At four or more active voices and at least 128 samples in a render segment, Qin distributes complete voice paths across the audio thread and one persistent real-time worker. Oscillators, FM, tuned noise, envelope state, per-voice filter coefficients, and per-voice filters run independently; the audio thread combines voices in their original order before the shared filter, Drive, Delay, and Transformer. Smaller segments render directly on the audio thread. Worker memory is allocated in `prepareToPlay`, and threading adds no plugin latency. See [the performance optimization report](Tests/PERFORMANCE_OPTIMIZATION.md) for serial and threaded measurements.
 
+## Performance controls
+
+- **Pitch** follows MIDI pitch bend and returns to center when released in the editor. The default range is ±2 semitones.
+- **Mod** follows CC1. At full travel it adds 5.5 Hz vibrato with a depth of ±50 cents.
+- **MPE** starts off. Enable it for a lower zone with manager channel 1 and member channels 2–16. The default member bend is ±48 semitones. Qin accepts MIDI RPN messages for zone layout and bend ranges. Channel pressure raises a voice's gain up to 6 dB. CC74 moves its cutoff up or down four octaves around 64. Use an active filter with some headroom, and set filter Merge to zero for fully independent slides. Note releases hold their last expression so a reused member channel can play a new pitch without bending the old tail.
+- Click **−** to fold OSC, Play, Filter, ENV, FX or Output. Click its named bar to reopen it. The editor height follows the tallest column. Folding leaves the sound and tab selection intact.
+- In **Delay**, drag **Tone** left for warmth or right for brightness. It applies opposing 400 Hz and 3 kHz shelves up to ±6 dB to the wet return. Zero is flat. MOD ENV can target Tone.
+
+![Qin with oscillator, filter and effects sections folded](Previews/qin-folded.png)
+
+## Unison and stereo width
+
+Spread now uses the full pan range around the oscillator's center. Set Unison above one and increase Detune so the channels develop different waveforms. Identical, phase-locked copies can still sound mono even when panned apart. Detuned copies use power normalization. Retriggered copies start with amplitude normalization and move to power normalization as the outer voices drift apart. Natural beating still changes short-term levels. Existing unison patches may sound louder and wider.
+
+At 48 kHz, the processor test plays A4 through one sine oscillator with retrigger on, centered pan, no effects and ±20 cents of detune. It measures 190 blocks of 512 samples after the first ten blocks. With eight copies at full Spread, the measured level changed from −8.97 dB to +0.03 dB relative to a single copy. Side energy rose from 1.3% to 14.6% of stereo energy.
+
+## Oscillators and tuning
+
 The **TUNE** button beside the voice count opens a hidden twelve-key tuning keyboard with root and A4 reference controls. It can reproduce Logic Pro's User tuning by entering the same cent offsets manually; see [Tuning in Logic Pro](TUNING.md). Each OSC tab has a draggable **Octave** readout styled like the voice count and a matching draggable **Fine** pitch readout beside Octave spanning −700 to +700 cents with a slower drag response. In the DELAY tab, **SYNC** switches the Time control between milliseconds and tempo-linked note lengths.
 
 Each OSC tab has **FM Amt** and **FM Source** controls. Any oscillator or the

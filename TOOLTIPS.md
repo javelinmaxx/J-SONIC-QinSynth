@@ -2,7 +2,7 @@
 
 | Control | Hint |
 | --- | --- |
-| Plugin title | Developer: J-Sonic Team; Year: 2026; Version: 0.8.1 |
+| Plugin title | Developer: J-Sonic Team; Year: 2026; Version: 0.8.5 |
 | Preset Menu | Opens factory and saved presets, with commands to save or delete your own presets. |
 | Preset Name | Browse presets in [full path to the preset folder]. |
 | Previous Preset | Loads the previous preset in the list. |
@@ -87,3 +87,8 @@
 | Mix | Blends the Lan effect with the synth. |
 | Tap Motion | Sets how far note onsets move Lan's feedback taps. |
 | Phase Motion | Sets how strongly note onsets change Lan's phase scatter. |
+| Pitch | Bends pitch two semitones in either direction and springs back on release. |
+| Mod | Adds up to half a semitone of vibrato at 5.5 Hz, following MIDI CC1. |
+| MPE | Enables member-channel pitch bend, pressure and CC74 slide for MPE controllers. |
+| Tone | Tilts only the delay and reverb returns from warm to bright. |
+| Section buttons | Collapse or expand the selected section. |

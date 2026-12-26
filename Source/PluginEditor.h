@@ -151,7 +151,15 @@ public:
     void resized() override;
 private:
     friend struct QinSynthEditorTestAccess;
-    static constexpr int designWidth=920, designHeight=640;
+    static constexpr int designWidth=920;
+    int designHeight=640;
+    std::array<juce::Component,6> sections;
+    std::array<juce::TextButton,6> folds;
+    std::array<bool,6> folded {};
+    juce::TextButton mpeButton;
+    juce::Slider pitchWheel, modWheel;
+    int sectionOffset(size_t index) const;
+    void refreshHeight();
     static constexpr int oscPlotX=34, oscPlotY=175, oscPlotWidth=168, oscPlotHeight=96;
     static constexpr int glidePlotX=292, glidePlotY=545, glidePlotSize=55;
     static constexpr int driveScopeX=800, driveScopeY=245, driveScopeWidth=92, driveScopeHeight=89;
@@ -257,8 +265,8 @@ private:
     juce::Label filterMergeLabel;
     QinResonanceIndicator resonanceIndicator;
     QinModulationOverlay modulationOverlay;
-    std::array<juce::Slider,44> sliders;
-    std::array<juce::Label,44> labels;
+    std::array<juce::Slider,45> sliders;
+    std::array<juce::Label,45> labels;
     std::array<juce::Slider,3> curveSliders;
     juce::Label curveLabel;
     std::array<QinWavePad,3> waves;
@@ -270,7 +278,7 @@ private:
     juce::ComboBox filterType, modTarget;
     juce::Label modTargetLabel;
     using State=juce::AudioProcessorValueTreeState;
-    std::array<std::unique_ptr<State::SliderAttachment>,44> sliderAttachments;
+    std::array<std::unique_ptr<State::SliderAttachment>,45> sliderAttachments;
     std::array<std::unique_ptr<State::SliderAttachment>,3> curveAttachments;
     std::array<std::unique_ptr<State::SliderAttachment>,3> retrigAttachments;
     std::unique_ptr<State::SliderAttachment> voiceCountAttachment;
@@ -279,7 +287,7 @@ private:
     std::array<std::unique_ptr<State::SliderAttachment>,3> fineAttachments;
     std::array<std::unique_ptr<State::SliderAttachment>,12> tuningAttachments;
     std::unique_ptr<State::SliderAttachment> tuningRootAttachment, tuningA4Attachment, verbNoteAttachment;
-    std::unique_ptr<State::ButtonAttachment> syncAttachment;
+    std::unique_ptr<State::ButtonAttachment> syncAttachment, mpeAttachment;
     std::unique_ptr<State::ButtonAttachment> polyLegatoAttachment;
     std::unique_ptr<State::SliderAttachment> legatoRuleAttachment;
     std::unique_ptr<State::SliderAttachment> slideTimeAttachment, slideShapeAttachment;
