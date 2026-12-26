@@ -2,7 +2,7 @@
 
 | Control | Hint |
 | --- | --- |
-| Plugin title | Developer: J-Sonic Team; Year: 2026; Version: 0.8.5 |
+| Plugin title | Developer: J-Sonic Team; Year: 2026; Version: 0.8.6 |
 | Preset Menu | Opens factory and saved presets, with commands to save or delete your own presets. |
 | Preset Name | Browse presets in [full path to the preset folder]. |
 | Previous Preset | Loads the previous preset in the list. |
